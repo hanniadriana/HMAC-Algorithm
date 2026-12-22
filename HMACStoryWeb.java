@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -30,10 +31,13 @@ import javax.crypto.spec.SecretKeySpec;
  *   hmac() below (our own implementation of RFC 2104), through the address /api/hmac.
  *
  * How to use:
- *   1. Run this file (NetBeans: Shift+F5). The browser opens http://localhost:8080
+ *   1. Run this file (NetBeans: Shift+F6). The browser opens http://localhost:8080
  *      (or the next free port, see the Output window).
  *   2. Choose the settings and press "Start the story", then "Next step".
  *   3. Stop the program with the red square in NetBeans.
+ *
+ * Online version: when the hosting service sets the PORT environment variable, the server
+ * accepts visitors from the internet on that port and does not open a browser.
  *
  * No extra library is needed. The whole file uses only ASCII characters, so it also
  * compiles correctly when the IDE encoding is not UTF-8.
@@ -164,12 +168,18 @@ public class HMACStoryWeb {
         }
     }
 
+    // Largest request accepted, in bytes (protects the public server from huge uploads)
+    private static final int MAX_BODY = 200000;
+
     // Helper: read the whole request body as text
     static String readBody(InputStream in) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         byte[] chunk = new byte[4096];
         int n;
-        while ((n = in.read(chunk)) != -1) buffer.write(chunk, 0, n);
+        while ((n = in.read(chunk)) != -1) {
+            buffer.write(chunk, 0, n);
+            if (buffer.size() > MAX_BODY) throw new IOException("Request is too large.");
+        }
         return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
     }
 
@@ -190,6 +200,11 @@ public class HMACStoryWeb {
     static void send(HttpExchange ex, int status, String contentType, String text) throws IOException {
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         ex.getResponseHeaders().set("Content-Type", contentType + "; charset=UTF-8");
+        if (ex.getRequestMethod().equalsIgnoreCase("HEAD")) { // health checks: headers only
+            ex.sendResponseHeaders(status, -1);
+            ex.close();
+            return;
+        }
         ex.sendResponseHeaders(status, bytes.length);
         OutputStream os = ex.getResponseBody();
         os.write(bytes);
@@ -200,21 +215,33 @@ public class HMACStoryWeb {
     // MAIN: start the web server and open the browser
     // ------------------------------------------------------------------
     public static void main(String[] args) throws Exception {
-        // Try ports 8080..8099 until one is free; bind only to this computer (localhost)
+        // Hosting services (e.g. Render) tell the program which port to use through PORT.
+        // On our own computer PORT is not set, so the program runs in local mode.
+        String hostPort = System.getenv("PORT");
+        boolean online = hostPort != null && !hostPort.trim().isEmpty();
+
         HttpServer server = null;
         int port = 8080;
-        for (; port <= 8099; port++) {
-            try {
-                server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
-                break;
-            } catch (IOException busy) {
-                // port already in use -> try the next one
+        if (online) {
+            // Online: accept visitors from the internet on the given port
+            port = Integer.parseInt(hostPort.trim());
+            server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        } else {
+            // Local: try ports 8080..8099 until one is free; bind only to this computer
+            for (; port <= 8099; port++) {
+                try {
+                    server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
+                    break;
+                } catch (IOException busy) {
+                    // port already in use -> try the next one
+                }
             }
         }
         if (server == null) {
             System.out.println("Could not start the server: ports 8080-8099 are all busy.");
             return;
         }
+        server.setExecutor(Executors.newFixedThreadPool(8)); // serve several visitors at once
 
         // The web page itself
         server.createContext("/", ex -> {
@@ -243,6 +270,11 @@ public class HMACStoryWeb {
             }
         });
         server.start();
+
+        if (online) {
+            System.out.println("HMAC story web app is online, listening on port " + port);
+            return; // the server keeps running; there is no browser to open here
+        }
 
         String url = "http://localhost:" + port + "/";
         System.out.println("HMAC story web app is running at " + url);
@@ -391,7 +423,7 @@ public class HMACStoryWeb {
         "<div id='board'></div>",
         "</div>",
         "",
-        "<footer>CSF3233 Cybersecurity &ndash; HMAC (RFC 2104). Every HMAC value on this page is calculated by the Java program running on your own computer.</footer>",
+        "<footer>CSF3233 Cybersecurity &ndash; HMAC (RFC 2104). Every HMAC value on this page is calculated by our Java program.</footer>",
         "</div>",
         "",
         "<script>",
